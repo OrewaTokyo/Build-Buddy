@@ -10,8 +10,8 @@ android {
         applicationId = "com.orewatokyo.buildbuddy"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = 2
+        versionName = "0.2"
     }
     val ks = file("release.jks")
     if (ks.exists()) signingConfigs.getByName("debug") {
