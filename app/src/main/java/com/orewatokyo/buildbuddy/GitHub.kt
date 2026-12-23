@@ -1,0 +1,118 @@
+package com.orewatokyo.buildbuddy
+
+import android.net.Uri
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.KeyStore
+import java.util.zip.ZipInputStream
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+private const val API = "https://api.github.com"
+
+fun JSONArray.objects() = (0 until length()).map { getJSONObject(it) }
+
+class GitHub(private val token: String) {
+    private fun open(url: String): HttpURLConnection {
+        val c = URL(url).openConnection() as HttpURLConnection
+        c.instanceFollowRedirects = false
+        c.connectTimeout = 30_000
+        c.readTimeout = 60_000
+        // the token is only ever sent to GitHub's API, never to redirect hosts
+        if (url.startsWith(API)) {
+            c.setRequestProperty("Authorization", "Bearer $token")
+            c.setRequestProperty("Accept", "application/vnd.github+json")
+        }
+        return c
+    }
+
+    private fun stream(path: String): InputStream {
+        var c = open(API + path)
+        if (c.responseCode in 301..308) c = open(c.getHeaderField("Location"))
+        check(c.responseCode < 300) { "GitHub error ${c.responseCode}. Check the token and its permissions." }
+        return c.inputStream
+    }
+
+    private fun text(path: String) = stream(path).bufferedReader().use { it.readText() }
+    private fun list(path: String, key: String) = JSONObject(text(path)).getJSONArray(key).objects()
+
+    fun repos() = JSONArray(text("/user/repos?per_page=100&sort=pushed")).objects().map { it.getString("full_name") }
+    fun runs(repo: String) = list("/repos/$repo/actions/runs?per_page=20", "workflow_runs")
+
+    fun upload(repo: String, name: String, bytes: ByteArray) {
+        val url = "$API/repos/$repo/contents/${Uri.encode(name)}"
+        val body = JSONObject().put("message", "Upload $name")
+            .put("content", Base64.encodeToString(bytes, Base64.NO_WRAP))
+        val old = open(url)
+        old.setRequestProperty("Accept", "application/vnd.github.object+json")
+        if (old.responseCode == 200)
+            body.put("sha", JSONObject(old.inputStream.bufferedReader().readText()).getString("sha"))
+        val c = open(url)
+        c.requestMethod = "PUT"
+        c.doOutput = true
+        c.outputStream.use { it.write(body.toString().toByteArray()) }
+        check(c.responseCode < 300) { "Upload failed (${c.responseCode}). The token needs Contents: read and write." }
+    }
+
+    fun errors(repo: String, run: Long) = list("/repos/$repo/actions/runs/$run/jobs", "jobs")
+        .filter { it.optString("conclusion") == "failure" }
+        .joinToString("\n\n") { job ->
+            val lines = stream("/repos/$repo/actions/jobs/${job.getLong("id")}/logs")
+                .bufferedReader().use { it.readLines() }.map { it.substringAfter("Z ") }
+            val hits = lines.indices.flatMap { i ->
+                val l = lines[i]
+                when {
+                    "What went wrong" in l -> (i..i + 4).toList()
+                    l.startsWith("e: ") || "error:" in l || "##[error]" in l || "FAILED" in l -> listOf(i)
+                    else -> emptyList()
+                }
+            }.distinct().mapNotNull { lines.getOrNull(it) }
+            job.getString("name") + "\n" + hits.ifEmpty { lines.takeLast(30) }.take(40).joinToString("\n")
+        }
+
+    fun apk(repo: String, run: Long, dir: File): File? {
+        for (a in list("/repos/$repo/actions/runs/$run/artifacts", "artifacts")) {
+            ZipInputStream(stream("/repos/$repo/actions/artifacts/${a.getLong("id")}/zip")).use { zip ->
+                while (true) {
+                    val entry = zip.nextEntry ?: break
+                    if (entry.name.endsWith(".apk"))
+                        return File(dir, "build.apk").also { f -> f.outputStream().use { zip.copyTo(it) } }
+                }
+            }
+        }
+        return null
+    }
+}
+
+/** Token encryption with a key that never leaves the Android Keystore. */
+object Vault {
+    private fun key(): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (ks.getKey("bb", null) as SecretKey?)?.let { return it }
+        val spec = KeyGenParameterSpec.Builder("bb", KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build()
+        return KeyGenerator.getInstance("AES", "AndroidKeyStore").apply { init(spec) }.generateKey()
+    }
+
+    fun seal(s: String): String {
+        val c = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key()) }
+        return Base64.encodeToString(c.iv + c.doFinal(s.toByteArray()), Base64.NO_WRAP)
+    }
+
+    fun unseal(s: String): String = runCatching {
+        val b = Base64.decode(s, Base64.NO_WRAP)
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, b, 0, 12))
+        String(c.doFinal(b, 12, b.size - 12))
+    }.getOrDefault("")
+}
