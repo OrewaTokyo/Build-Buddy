@@ -21,6 +21,8 @@ private const val API = "https://api.github.com"
 
 fun JSONArray.objects() = (0 until length()).map { getJSONObject(it) }
 
+class Run(val id: Long, val name: String, val state: String, val done: Boolean, val number: Int, val created: String)
+
 class GitHub(private val token: String) {
     private fun open(url: String): HttpURLConnection {
         val c = URL(url).openConnection() as HttpURLConnection
@@ -46,10 +48,30 @@ class GitHub(private val token: String) {
     private fun list(path: String, key: String) = JSONObject(text(path)).getJSONArray(key).objects()
 
     fun repos() = JSONArray(text("/user/repos?per_page=100&sort=pushed")).objects().map { it.getString("full_name") }
-    fun runs(repo: String) = list("/repos/$repo/actions/runs?per_page=20", "workflow_runs")
+    fun runs(repo: String) = list("/repos/$repo/actions/runs?per_page=30", "workflow_runs").map {
+        val done = it.getString("status") == "completed"
+        Run(it.getLong("id"), it.getString("name"), it.getString(if (done) "conclusion" else "status"), done,
+            it.getInt("run_number"), it.getString("created_at").take(16).replace('T', ' ') + " UTC")
+    }
+
+    private fun post(path: String) {
+        val c = open(API + path)
+        c.requestMethod = "POST"
+        c.doOutput = true
+        c.outputStream.close()
+        check(c.responseCode < 300) { "GitHub said ${c.responseCode}. The token needs Actions: read and write." }
+    }
+
+    fun cancel(repo: String, run: Long) = post("/repos/$repo/actions/runs/$run/cancel")
+
+    fun rerun(repo: String, run: Run) = post(
+        "/repos/$repo/actions/runs/${run.id}/" + if (run.state == "cancelled") "rerun" else "rerun-failed-jobs"
+    )
+
+    fun exists(repo: String, path: String) = open("$API/repos/$repo/contents/$path").responseCode == 200
 
     fun upload(repo: String, name: String, bytes: ByteArray) {
-        val url = "$API/repos/$repo/contents/${Uri.encode(name)}"
+        val url = "$API/repos/$repo/contents/${Uri.encode(name, "/")}"
         val body = JSONObject().put("message", "Upload $name")
             .put("content", Base64.encodeToString(bytes, Base64.NO_WRAP))
         val old = open(url)
@@ -60,7 +82,7 @@ class GitHub(private val token: String) {
         c.requestMethod = "PUT"
         c.doOutput = true
         c.outputStream.use { it.write(body.toString().toByteArray()) }
-        check(c.responseCode < 300) { "Upload failed (${c.responseCode}). The token needs Contents: read and write." }
+        check(c.responseCode < 300) { "Upload failed (${c.responseCode}). Check Contents (and Workflows for setup) write access." }
     }
 
     fun errors(repo: String, run: Long) = list("/repos/$repo/actions/runs/$run/jobs", "jobs")
@@ -80,7 +102,7 @@ class GitHub(private val token: String) {
         }
 
     fun apk(repo: String, run: Long, dir: File): File? {
-        for (a in list("/repos/$repo/actions/runs/$run/artifacts", "artifacts")) {
+        for (a in list("/repos/$repo/actions/runs/$run/artifacts", "artifacts").filter { !it.optBoolean("expired") }) {
             ZipInputStream(stream("/repos/$repo/actions/artifacts/${a.getLong("id")}/zip")).use { zip ->
                 while (true) {
                     val entry = zip.nextEntry ?: break
