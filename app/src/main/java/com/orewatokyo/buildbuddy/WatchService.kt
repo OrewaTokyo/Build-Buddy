@@ -44,16 +44,19 @@ object Watch {
     var message by mutableStateOf("")
     var runs by mutableStateOf(emptyList<Run>())
     var errors by mutableStateOf("")
-    var apk by mutableStateOf<File?>(null)
+    var files by mutableStateOf(emptyList<File>())
+    var title = ""
+    var branch = ""
     var started = 0L
     var repo = ""
     var zip: ZipInfo? = null
     var again = emptyList<Run>()
 
-    fun start(ctx: Context, target: String, upload: ZipInfo? = null, rerun: List<Run> = emptyList()) {
+    fun start(ctx: Context, target: String, upload: ZipInfo? = null, rerun: List<Run> = emptyList(), ref: String = "") {
         if (busy) return
         busy = true; repo = target; zip = upload; again = rerun
-        errors = ""; apk = null; runs = emptyList()
+        errors = ""; files = emptyList(); branch = ref
+        File(ctx.cacheDir, "files").deleteRecursively(); runs = emptyList()
         message = if (upload != null) "Uploading…" else "Re-running…"
         started = SystemClock.elapsedRealtime()
         ContextCompat.startForegroundService(ctx, Intent(ctx, WatchService::class.java))
@@ -105,9 +108,11 @@ class WatchService : Service() {
         val repo = Watch.repo
         val zip = Watch.zip
         val again = Watch.again
+        val ref = Watch.branch
+        var retried = false
         val before = withContext(Dispatchers.IO) {
             val last = gh.runs(repo).maxOfOrNull { it.id } ?: 0L
-            if (zip != null) gh.upload(repo, zip.name, zip.bytes) else again.forEach { gh.rerun(repo, it) }
+            if (zip != null) gh.upload(repo, zip.name, zip.bytes, ref) else again.forEach { gh.rerun(repo, it) }
             last
         }
         Watch.message = "Waiting for the workflow…"
@@ -116,7 +121,7 @@ class WatchService : Service() {
         repeat(180) { tick ->
             delay(10_000)
             val runs = withContext(Dispatchers.IO) { runCatching { gh.runs(repo) }.getOrNull() }
-                ?.filter { it.id > before || it.id in ids } ?: return@repeat
+                ?.filter { (it.id > before && (ref.isEmpty() || it.branch == ref)) || it.id in ids } ?: return@repeat
             if (runs.isEmpty()) {
                 check(tick < 18) { "No workflow started. Check the repo's Actions tab." }
                 return@repeat
@@ -126,9 +131,25 @@ class WatchService : Service() {
             quiet = if (runs.all { it.done }) quiet + 1 else 0
             if (quiet < 3) return@repeat
             val bad = runs.firstOrNull { it.state != "success" && it.state != "skipped" }
+            var retrying = false
             withContext(Dispatchers.IO) {
-                if (bad != null) Watch.errors = gh.errors(repo, bad.id)
-                else Watch.apk = runs.firstNotNullOfOrNull { gh.apk(repo, it.id, cacheDir) }
+                if (bad != null) {
+                    gh.flaky = false
+                    val found = gh.errors(repo, bad.id)
+                    if (gh.flaky && !retried && getSharedPreferences("bb", MODE_PRIVATE).getBoolean("retry", true)) {
+                        gh.rerun(repo, bad)
+                        retried = true
+                        retrying = true
+                    } else {
+                        Watch.title = "$repo · run #${bad.number} (${bad.branch})"
+                        Watch.errors = found
+                    }
+                } else Watch.files = runs.filter { it.state == "success" }.flatMap { gh.files(repo, it.id, cacheDir) }
+            }
+            if (retrying) {
+                Watch.message = "Download error, re-running once…"
+                quiet = 0
+                return@repeat
             }
             Watch.message = when {
                 bad == null -> "Build passed"

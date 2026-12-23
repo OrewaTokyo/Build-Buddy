@@ -18,10 +18,11 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 private const val API = "https://api.github.com"
+private val download = Regex("status code:? (429|502|503|504)|Too Many Requests|Connection reset|Read timed out")
 
 fun JSONArray.objects() = (0 until length()).map { getJSONObject(it) }
 
-class Run(val id: Long, val name: String, val state: String, val done: Boolean, val number: Int, val created: String)
+class Run(val id: Long, val name: String, val state: String, val done: Boolean, val number: Int, val created: String, val branch: String)
 
 class GitHub(private val token: String) {
     private fun open(url: String): HttpURLConnection {
@@ -57,11 +58,16 @@ class GitHub(private val token: String) {
         return login to (c.getHeaderField("github-authentication-token-expiration") ?: "").take(10)
     }
 
+    /** Set by errors() when the log shows a temporary download problem. */
+    var flaky = false
+
+    fun branches(repo: String) = JSONArray(text("/repos/$repo/branches?per_page=100")).objects().map { it.getString("name") }
+
     fun repos() = JSONArray(text("/user/repos?per_page=100&sort=pushed")).objects().map { it.getString("full_name") }
     fun runs(repo: String) = list("/repos/$repo/actions/runs?per_page=30", "workflow_runs").map {
         val done = it.getString("status") == "completed"
         Run(it.getLong("id"), it.getString("name"), it.getString(if (done) "conclusion" else "status"), done,
-            it.getInt("run_number"), it.getString("created_at").take(16).replace('T', ' ') + " UTC")
+            it.getInt("run_number"), it.getString("created_at").take(16).replace('T', ' ') + " UTC", it.optString("head_branch"))
     }
 
     private fun post(path: String) {
@@ -80,11 +86,12 @@ class GitHub(private val token: String) {
 
     fun exists(repo: String, path: String) = open("$API/repos/$repo/contents/$path").responseCode == 200
 
-    fun upload(repo: String, name: String, bytes: ByteArray) {
+    fun upload(repo: String, name: String, bytes: ByteArray, branch: String = "") {
         val url = "$API/repos/$repo/contents/${Uri.encode(name, "/")}"
         val body = JSONObject().put("message", "Upload $name")
             .put("content", Base64.encodeToString(bytes, Base64.NO_WRAP))
-        val old = open(url)
+        if (branch.isNotEmpty()) body.put("branch", branch)
+        val old = open(if (branch.isEmpty()) url else "$url?ref=${Uri.encode(branch)}")
         old.setRequestProperty("Accept", "application/vnd.github.object+json")
         if (old.responseCode == 200)
             body.put("sha", JSONObject(old.inputStream.bufferedReader().readText()).getString("sha"))
@@ -100,6 +107,7 @@ class GitHub(private val token: String) {
         .joinToString("\n\n") { job ->
             val lines = stream("/repos/$repo/actions/jobs/${job.getLong("id")}/logs")
                 .bufferedReader().use { it.readLines() }.map { it.substringAfter("Z ") }
+            if (lines.any { download.containsMatchIn(it) }) flaky = true
             val hits = lines.indices.flatMap { i ->
                 val l = lines[i]
                 when {
@@ -111,17 +119,19 @@ class GitHub(private val token: String) {
             job.getString("name") + "\n" + hits.ifEmpty { lines.takeLast(30) }.take(40).joinToString("\n")
         }
 
-    fun apk(repo: String, run: Long, dir: File): File? {
+    fun files(repo: String, run: Long, dir: File): List<File> {
+        val out = mutableListOf<File>()
         for (a in list("/repos/$repo/actions/runs/$run/artifacts", "artifacts").filter { !it.optBoolean("expired") }) {
+            val folder = File(dir, "files/${a.getLong("id")}").apply { mkdirs() }
             ZipInputStream(stream("/repos/$repo/actions/artifacts/${a.getLong("id")}/zip")).use { zip ->
                 while (true) {
                     val entry = zip.nextEntry ?: break
-                    if (entry.name.endsWith(".apk"))
-                        return File(dir, "build.apk").also { f -> f.outputStream().use { zip.copyTo(it) } }
+                    // only the file name is kept, so an entry can't write outside the folder
+                    if (!entry.isDirectory) out.add(File(folder, File(entry.name).name).also { f -> f.outputStream().use { zip.copyTo(it) } })
                 }
             }
         }
-        return null
+        return out
     }
 }
 

@@ -55,10 +55,12 @@ object Session {
     var repo by mutableStateOf("")
     var repos by mutableStateOf(emptyList<String>())
     var zip by mutableStateOf<ZipInfo?>(null)
+    var branch by mutableStateOf("")
 
     fun load(p: SharedPreferences) {
         token = Vault.unseal(p.getString("token", "")!!)
         repo = p.getString("repo", "")!!
+        branch = p.getString("branch", "")!!
     }
 
     suspend fun refresh() {

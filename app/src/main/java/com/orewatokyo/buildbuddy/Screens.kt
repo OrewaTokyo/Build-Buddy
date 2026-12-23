@@ -50,6 +50,7 @@ fun BuildTab(openSettings: () -> Unit) {
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     var choosing by remember { mutableStateOf(false) }
+    var branches by remember { mutableStateOf<List<String>?>(null) }
     var search by remember { mutableStateOf("") }
     var showFiles by remember { mutableStateOf(false) }
     var seconds by remember { mutableStateOf(0L) }
@@ -75,6 +76,30 @@ fun BuildTab(openSettings: () -> Unit) {
         Text("Repository", color = Teal, style = MaterialTheme.typography.labelLarge)
         Text(Session.repo.ifEmpty { "Tap to choose" }, style = MaterialTheme.typography.titleMedium)
     }
+    if (Session.repo.isNotEmpty()) Panel(if (Watch.busy) null else ({
+        val target = Session.repo
+        scope.io { branches = it.branches(target) }
+    })) {
+        Text("Branch", color = Teal, style = MaterialTheme.typography.labelLarge)
+        Text(Session.branch.ifEmpty { "Default branch" }, style = MaterialTheme.typography.titleMedium)
+    }
+    branches?.let { names ->
+        AlertDialog(
+            onDismissRequest = { branches = null },
+            title = { Text("Choose a branch") },
+            confirmButton = { TextButton({ branches = null }) { Text("Close") } },
+            text = {
+                LazyColumn(Modifier.heightIn(max = 360.dp)) {
+                    items(listOf("") + names) { b ->
+                        Text(b.ifEmpty { "Default branch" }, Modifier.fillMaxWidth().clickable {
+                            Session.branch = b; branches = null
+                            ctx.prefs.edit().putString("branch", b).apply()
+                        }.padding(vertical = 14.dp))
+                    }
+                }
+            }
+        )
+    }
     Panel(if (Watch.busy) null else ({
         (ctx as MainActivity).external = true
         picker.launch(arrayOf("application/zip", "application/x-zip-compressed"))
@@ -90,7 +115,7 @@ fun BuildTab(openSettings: () -> Unit) {
         }
     }
     Button(
-        { Session.zip?.let { Watch.start(ctx, Session.repo, upload = it) } },
+        { Session.zip?.let { Watch.start(ctx, Session.repo, upload = it, ref = Session.branch) } },
         Modifier.fillMaxWidth().height(56.dp),
         enabled = !Watch.busy && Session.repo.isNotEmpty() && Session.zip?.files?.isNotEmpty() == true
     ) {
@@ -115,14 +140,15 @@ fun BuildTab(openSettings: () -> Unit) {
             scope.io { gh -> active.forEach { gh.cancel(target, it.id) } }
         }) { Text("Cancel build") }
         val failed = Watch.runs.filter { it.done && it.state != "success" && it.state != "skipped" }
-        if (!Watch.busy && failed.isNotEmpty()) OutlinedButton({ Watch.start(ctx, Watch.repo, rerun = failed) }) {
+        if (!Watch.busy && failed.isNotEmpty()) OutlinedButton({ Watch.start(ctx, Watch.repo, rerun = failed, ref = Watch.branch) }) {
             Text("Re-run failed")
         }
-        Watch.apk?.let { file -> Button({ ctx.install(file) }, Modifier.fillMaxWidth()) { Text("Install APK") } }
+        FileList()
     }
     if (Watch.errors.isNotEmpty()) Panel {
         Text("Errors", color = Red, style = MaterialTheme.typography.titleMedium)
         OutlinedButton({ clipboard.setText(AnnotatedString(Watch.errors)) }) { Text("Copy all") }
+        Button({ ctx.share("Build failed: ${Watch.title}\n\n${Watch.errors}") }) { Text("Share report") }
         SelectionContainer { Text(Watch.errors, fontFamily = FontFamily.Monospace, fontSize = 12.sp) }
     }
 
@@ -137,7 +163,8 @@ fun BuildTab(openSettings: () -> Unit) {
                 LazyColumn(Modifier.heightIn(max = 320.dp)) {
                     items(Session.repos.filter { it.contains(search, ignoreCase = true) }) { r ->
                         Text(r, Modifier.fillMaxWidth().clickable {
-                            Session.repo = r; choosing = false
+                            Session.repo = r; Session.branch = ""; choosing = false
+                            ctx.prefs.edit().remove("branch").apply()
                             ctx.prefs.edit().putString("repo", r).apply()
                         }.padding(vertical = 14.dp))
                     }
@@ -176,25 +203,26 @@ fun HistoryTab(showBuild: () -> Unit) {
         Panel {
             Text("#${r.number} ${r.name}", style = MaterialTheme.typography.titleMedium)
             Text(r.state.replace('_', ' '), color = stateColor(r.state))
-            Text(r.created, color = Muted, fontSize = 12.sp)
+            Text("${r.branch} · ${r.created}", color = Muted, fontSize = 12.sp)
             Row {
                 if (!r.done) TextButton({ scope.io { it.cancel(repo, r.id); reload++ } }) { Text("Cancel") }
                 else if (r.state == "success") TextButton({
-                    Watch.runs = emptyList(); Watch.errors = ""; Watch.apk = null; Watch.message = "Downloading…"
+                    Watch.runs = emptyList(); Watch.errors = ""; Watch.files = emptyList(); Watch.message = "Downloading…"
                     showBuild()
                     // outlives this tab, which is about to close
                     MainScope().io {
-                        Watch.apk = it.apk(repo, r.id, ctx.cacheDir)
-                        Watch.message = if (Watch.apk != null) "APK ready" else "No APK kept for this run"
+                        Watch.files = it.files(repo, r.id, ctx.cacheDir)
+                        Watch.message = if (Watch.files.isNotEmpty()) "Files ready" else "No files kept for this run"
                     }
-                }, enabled = !Watch.busy) { Text("Get APK") }
+                }, enabled = !Watch.busy) { Text("Get files") }
                 else {
                     TextButton({
-                        Watch.message = "Errors from run #${r.number}"; Watch.runs = emptyList(); Watch.apk = null
+                        Watch.message = "Errors from run #${r.number}"; Watch.runs = emptyList(); Watch.files = emptyList()
+                        Watch.title = "$repo · run #${r.number} (${r.branch})"
                         showBuild()
                         MainScope().io { Watch.errors = it.errors(repo, r.id) }
                     }, enabled = !Watch.busy) { Text("Errors") }
-                    TextButton({ Watch.start(ctx, repo, rerun = listOf(r)); showBuild() }, enabled = !Watch.busy) { Text("Re-run") }
+                    TextButton({ Watch.start(ctx, repo, rerun = listOf(r), ref = r.branch); showBuild() }, enabled = !Watch.busy) { Text("Re-run") }
                 }
             }
         }
@@ -225,6 +253,7 @@ fun SettingsTab(showBuild: () -> Unit) {
     var lock by remember { mutableStateOf(ctx.prefs.getBoolean("lock", false)) }
     var secure by remember { mutableStateOf(ctx.prefs.getBoolean("secure", false)) }
     var confirm by remember { mutableStateOf("") }
+    var retry by remember { mutableStateOf(ctx.prefs.getBoolean("retry", true)) }
 
     fun connect() {
         val token = draft.trim()
@@ -280,6 +309,12 @@ fun SettingsTab(showBuild: () -> Unit) {
         }
         Text("The token is encrypted with Android Keystore and sent only to api.github.com.", color = Muted)
     }
+    Section("Builds") {
+        Toggle("Re-run once after a download error", retry) {
+            retry = it
+            ctx.prefs.edit().putBoolean("retry", it).apply()
+        }
+    }
     Section("Repository") {
         Text(Session.repo.ifEmpty { "No repository chosen" })
         OutlinedButton({ confirm = "setup" }, Modifier.fillMaxWidth(),
@@ -292,7 +327,7 @@ fun SettingsTab(showBuild: () -> Unit) {
         }, Modifier.fillMaxWidth()) { Text("Notification settings") }
     }
     Section("About") {
-        Text("Build Buddy 1.0")
+        Text("Build Buddy 1.1")
         TextButton({ ctx.browse("https://github.com/OrewaTokyo/Build-Buddy") }) { Text("Source on GitHub") }
     }
 
