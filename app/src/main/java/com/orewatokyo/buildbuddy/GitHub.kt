@@ -30,7 +30,7 @@ class GitHub(private val token: String) {
         c.connectTimeout = 30_000
         c.readTimeout = 60_000
         // the token is only ever sent to GitHub's API, never to redirect hosts
-        if (url.startsWith(API)) {
+        if (c.url.protocol == "https" && c.url.host == "api.github.com") {
             c.setRequestProperty("Authorization", "Bearer $token")
             c.setRequestProperty("Accept", "application/vnd.github+json")
         }
@@ -46,6 +46,16 @@ class GitHub(private val token: String) {
 
     private fun text(path: String) = stream(path).bufferedReader().use { it.readText() }
     private fun list(path: String, key: String) = JSONObject(text(path)).getJSONArray(key).objects()
+
+    /** Login name and token expiry date (empty if it never expires). */
+    fun account(): Pair<String, String> {
+        val c = open("$API/user")
+        check(c.responseCode == 200) {
+            if (c.responseCode == 401) "Token is wrong, expired or revoked." else "GitHub error ${c.responseCode}"
+        }
+        val login = JSONObject(c.inputStream.bufferedReader().use { it.readText() }).getString("login")
+        return login to (c.getHeaderField("github-authentication-token-expiration") ?: "").take(10)
+    }
 
     fun repos() = JSONArray(text("/user/repos?per_page=100&sort=pushed")).objects().map { it.getString("full_name") }
     fun runs(repo: String) = list("/repos/$repo/actions/runs?per_page=30", "workflow_runs").map {
@@ -117,6 +127,10 @@ class GitHub(private val token: String) {
 
 /** Token encryption with a key that never leaves the Android Keystore. */
 object Vault {
+    fun wipe() {
+        KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry("bb")
+    }
+
     private fun key(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         (ks.getKey("bb", null) as SecretKey?)?.let { return it }
