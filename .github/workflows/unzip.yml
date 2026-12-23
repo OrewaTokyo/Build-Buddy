@@ -1,1 +1,23 @@
-hi
+name: Unzip
+on:
+  push:
+    paths: ['*.zip']
+permissions:
+  contents: write
+  actions: write
+jobs:
+  unzip:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract, push and start the build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for z in *.zip; do unzip -o "$z" -x '.github/*'; rm "$z"; done
+          git config user.name github-actions
+          git config user.email github-actions@github.com
+          git add -A
+          git diff --cached --quiet || git commit -m "Unzip upload"
+          git push
+          gh workflow run build.yml --ref "$GITHUB_REF_NAME"
