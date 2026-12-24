@@ -53,6 +53,8 @@ fun BuildTab(openSettings: () -> Unit) {
     var branches by remember { mutableStateOf<List<String>?>(null) }
     var search by remember { mutableStateOf("") }
     var showFiles by remember { mutableStateOf(false) }
+    var commit by remember { mutableStateOf("") }
+    var flows by remember { mutableStateOf<List<Pair<Long, String>>?>(null) }
     var seconds by remember { mutableStateOf(0L) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) {
         if (it != null) scope.launch { ctx.readZip(it) }
@@ -92,7 +94,7 @@ fun BuildTab(openSettings: () -> Unit) {
                 LazyColumn(Modifier.heightIn(max = 360.dp)) {
                     items(listOf("") + names) { b ->
                         Text(b.ifEmpty { "Default branch" }, Modifier.fillMaxWidth().clickable {
-                            Session.branch = b; branches = null
+                            Session.branch = b; Session.dir = ""; Session.open = null; branches = null
                             ctx.prefs.edit().putString("branch", b).apply()
                         }.padding(vertical = 14.dp))
                     }
@@ -114,8 +116,10 @@ fun BuildTab(openSettings: () -> Unit) {
             if (showFiles) Text(z.files.take(200).joinToString("\n"), fontSize = 12.sp, color = Muted)
         }
     }
+    if (Session.zip != null) OutlinedTextField(commit, { commit = it }, Modifier.fillMaxWidth(),
+        label = { Text("Commit message (optional)") }, enabled = !Watch.busy)
     Button(
-        { Session.zip?.let { Watch.start(ctx, Session.repo, upload = it, ref = Session.branch) } },
+        { Session.zip?.let { Watch.start(ctx, Session.repo, upload = it, ref = Session.branch, note = commit) } },
         Modifier.fillMaxWidth().height(56.dp),
         enabled = !Watch.busy && Session.repo.isNotEmpty() && Session.zip?.files?.isNotEmpty() == true
     ) {
@@ -124,6 +128,27 @@ fun BuildTab(openSettings: () -> Unit) {
             Session.zip?.warnings?.isNotEmpty() == true -> "Push anyway"
             else -> "Push and build"
         })
+    }
+    OutlinedButton({
+        val target = Session.repo
+        scope.io { flows = it.workflows(target) }
+    }, Modifier.fillMaxWidth(), enabled = Session.repo.isNotEmpty() && !Watch.busy) { Text("Run a workflow") }
+    flows?.let { list ->
+        AlertDialog(
+            onDismissRequest = { flows = null },
+            title = { Text("Run on ${Session.branch.ifEmpty { "default branch" }}") },
+            confirmButton = { TextButton({ flows = null }) { Text("Close") } },
+            text = {
+                LazyColumn(Modifier.heightIn(max = 360.dp)) {
+                    items(list) { (id, name) ->
+                        Text(name, Modifier.fillMaxWidth().clickable {
+                            flows = null
+                            Watch.start(ctx, Session.repo, ref = Session.branch, flow = id)
+                        }.padding(vertical = 14.dp))
+                    }
+                }
+            }
+        )
     }
     if (Watch.message.isNotEmpty()) Panel {
         Text(Watch.message, style = MaterialTheme.typography.titleMedium)
@@ -163,7 +188,7 @@ fun BuildTab(openSettings: () -> Unit) {
                 LazyColumn(Modifier.heightIn(max = 320.dp)) {
                     items(Session.repos.filter { it.contains(search, ignoreCase = true) }) { r ->
                         Text(r, Modifier.fillMaxWidth().clickable {
-                            Session.repo = r; Session.branch = ""; choosing = false
+                            Session.repo = r; Session.branch = ""; Session.dir = ""; Session.open = null; choosing = false
                             ctx.prefs.edit().remove("branch").apply()
                             ctx.prefs.edit().putString("repo", r).apply()
                         }.padding(vertical = 14.dp))
@@ -334,7 +359,7 @@ fun SettingsTab(showBuild: () -> Unit) {
         }, Modifier.fillMaxWidth()) { Text("Notification settings") }
     }
     Section("About") {
-        Text("Build Buddy 1.2")
+        Text("Build Buddy 1.3")
         TextButton({ ctx.browse("https://github.com/OrewaTokyo/Build-Buddy") }) { Text("Source on GitHub") }
     }
 

@@ -24,6 +24,8 @@ fun JSONArray.objects() = (0 until length()).map { getJSONObject(it) }
 
 class Run(val id: Long, val name: String, val state: String, val done: Boolean, val number: Int, val created: String, val branch: String, val attempt: Int, val event: String)
 
+class Entry(val name: String, val path: String, val dir: Boolean, val size: Long, val sha: String)
+
 class GitHub(private val token: String) {
     private fun open(url: String): HttpURLConnection {
         val c = URL(url).openConnection() as HttpURLConnection
@@ -87,21 +89,62 @@ class GitHub(private val token: String) {
         "/repos/$repo/actions/runs/${run.id}/" + if (run.state == "cancelled") "rerun" else "rerun-failed-jobs"
     )
 
-    fun exists(repo: String, path: String) = open("$API/repos/$repo/contents/$path").responseCode == 200
+    fun exists(repo: String, path: String, branch: String = "") =
+        open(API + contents(repo, path) + ref(branch)).responseCode == 200
 
-    fun upload(repo: String, name: String, bytes: ByteArray, branch: String = "") {
+    private fun ref(branch: String) = if (branch.isEmpty()) "" else "?ref=${Uri.encode(branch)}"
+    private fun contents(repo: String, path: String) = "/repos/$repo/contents/${Uri.encode(path, "/")}"
+
+    private fun send(method: String, path: String, body: JSONObject): Int {
+        val c = open(API + path)
+        c.requestMethod = method
+        c.doOutput = true
+        c.outputStream.use { it.write(body.toString().toByteArray()) }
+        return c.responseCode
+    }
+
+    fun dir(repo: String, path: String, branch: String) =
+        JSONArray(text(contents(repo, path) + ref(branch))).objects().map {
+            Entry(it.getString("name"), it.getString("path"), it.getString("type") == "dir", it.getLong("size"), it.getString("sha"))
+        }.sortedWith(compareBy({ !it.dir }, { it.name.lowercase() }))
+
+    fun file(repo: String, path: String, branch: String): Pair<ByteArray, String> {
+        val o = JSONObject(text(contents(repo, path) + ref(branch)))
+        return Base64.decode(o.getString("content"), Base64.DEFAULT) to o.getString("sha")
+    }
+
+    fun delete(repo: String, path: String, sha: String, branch: String, message: String) {
+        val body = JSONObject().put("message", message.ifBlank { "Delete $path" }).put("sha", sha)
+        if (branch.isNotEmpty()) body.put("branch", branch)
+        val code = send("DELETE", contents(repo, path), body)
+        check(code < 300) { "Delete failed ($code). Check write access, or open the file again." }
+    }
+
+    fun workflows(repo: String) = list("/repos/$repo/actions/workflows?per_page=100", "workflows")
+        .filter { it.getString("state") == "active" }.map { it.getLong("id") to it.getString("name") }
+
+    fun dispatch(repo: String, id: Long, branch: String) {
+        val code = send("POST", "/repos/$repo/actions/workflows/$id/dispatches", JSONObject().put("ref", branch))
+        check(code < 300) {
+            if (code == 422) "This workflow can't be started by hand on that branch." else "GitHub said $code. The token needs Actions write access."
+        }
+    }
+
+    fun upload(repo: String, name: String, bytes: ByteArray, branch: String = "", message: String = "", sha: String? = null) {
         val url = "$API/repos/$repo/contents/${Uri.encode(name, "/")}"
-        val body = JSONObject().put("message", "Upload $name")
+        val body = JSONObject().put("message", message.ifBlank { "Upload $name" })
             .put("content", Base64.encodeToString(bytes, Base64.NO_WRAP))
         if (branch.isNotEmpty()) body.put("branch", branch)
         val old = open(if (branch.isEmpty()) url else "$url?ref=${Uri.encode(branch)}")
         old.setRequestProperty("Accept", "application/vnd.github.object+json")
-        if (old.responseCode == 200)
+        if (sha != null) body.put("sha", sha)
+        else if (old.responseCode == 200)
             body.put("sha", JSONObject(old.inputStream.bufferedReader().readText()).getString("sha"))
         val c = open(url)
         c.requestMethod = "PUT"
         c.doOutput = true
         c.outputStream.use { it.write(body.toString().toByteArray()) }
+        check(c.responseCode != 409) { "The file changed on GitHub. Open it again." }
         check(c.responseCode < 300) { "Upload failed (${c.responseCode}). Check Contents (and Workflows for setup) write access." }
     }
 

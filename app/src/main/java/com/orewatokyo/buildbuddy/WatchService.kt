@@ -47,17 +47,19 @@ object Watch {
     var files by mutableStateOf(emptyList<File>())
     var title = ""
     var branch = ""
+    var workflow = 0L
+    var commit = ""
     var started = 0L
     var repo = ""
     var zip: ZipInfo? = null
     var again = emptyList<Run>()
 
-    fun start(ctx: Context, target: String, upload: ZipInfo? = null, rerun: List<Run> = emptyList(), ref: String = "") {
+    fun start(ctx: Context, target: String, upload: ZipInfo? = null, rerun: List<Run> = emptyList(), ref: String = "", flow: Long = 0L, note: String = "") {
         if (busy) return
-        busy = true; repo = target; zip = upload; again = rerun
+        busy = true; workflow = flow; commit = note; repo = target; zip = upload; again = rerun
         errors = ""; files = emptyList(); branch = ref
         File(ctx.cacheDir, "files").deleteRecursively(); runs = emptyList()
-        message = if (upload != null) "Uploading…" else "Re-running…"
+        message = if (upload != null) "Uploading…" else if (flow != 0L) "Starting workflow…" else "Re-running…"
         started = SystemClock.elapsedRealtime()
         runCatching { ContextCompat.startForegroundService(ctx, Intent(ctx, WatchService::class.java)) }
             .onFailure { busy = false; message = "Couldn't start: ${it.message}" }
@@ -121,7 +123,9 @@ class WatchService : Service() {
         var retried = false
         val before = withContext(Dispatchers.IO) {
             val last = gh.runs(repo).maxOfOrNull { it.id } ?: 0L
-            if (zip != null) gh.upload(repo, zip.name, zip.bytes, Watch.branch) else again.forEach { gh.rerun(repo, it) }
+            if (zip != null) gh.upload(repo, zip.name, zip.bytes, Watch.branch, Watch.commit)
+            else if (Watch.workflow != 0L) gh.dispatch(repo, Watch.workflow, ref)
+            else again.forEach { gh.rerun(repo, it) }
             last
         }
         Watch.message = "Waiting for the workflow…"

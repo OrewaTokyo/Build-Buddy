@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Create
 import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
@@ -56,6 +57,10 @@ object Session {
     var repos by mutableStateOf(emptyList<String>())
     var zip by mutableStateOf<ZipInfo?>(null)
     var branch by mutableStateOf("")
+    var dir by mutableStateOf("")
+    var open by mutableStateOf<OpenFile?>(null)
+    var draft by mutableStateOf("")
+    var pending by mutableStateOf(emptyList<Pair<String, ByteArray>>())
 
     fun load(p: SharedPreferences) {
         token = Vault.unseal(p.getString("token", "")!!)
@@ -163,14 +168,21 @@ private fun Root(shared: Uri?, consumed: () -> Unit) {
     LaunchedEffect(Session.token) { Session.refresh() }
     LaunchedEffect(shared) {
         if (shared != null) {
-            tab = 0
-            ctx.readZip(shared)
+            val zip = ctx.displayName(shared).endsWith(".zip") || ctx.contentResolver.getType(shared)?.contains("zip") == true
+            if (zip) {
+                tab = 0
+                ctx.readZip(shared)
+            } else {
+                tab = 2
+                Session.open = null
+                ctx.readFiles(listOf(shared))
+            }
             consumed()
         }
     }
     Scaffold(containerColor = Navy, contentColor = Ink, bottomBar = {
         NavigationBar(containerColor = Surf) {
-            listOf("Build" to Icons.Filled.Build, "History" to Icons.Filled.DateRange, "Settings" to Icons.Filled.Settings)
+            listOf("Build" to Icons.Filled.Build, "History" to Icons.Filled.DateRange, "Files" to Icons.Filled.Create, "Settings" to Icons.Filled.Settings)
                 .forEachIndexed { i, (label, icon) ->
                     NavigationBarItem(tab == i, { tab = i }, { Icon(icon, null) }, label = { Text(label) })
                 }
@@ -182,8 +194,9 @@ private fun Root(shared: Uri?, consumed: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 when (tab) {
-                    0 -> BuildTab { tab = 2 }
+                    0 -> BuildTab { tab = 3 }
                     1 -> HistoryTab { tab = 0 }
+                    2 -> FilesTab()
                     else -> SettingsTab { tab = 0 }
                 }
             }

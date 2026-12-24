@@ -1,4 +1,4 @@
-# Build Buddy 1.2
+# Build Buddy 1.3
 
 Zip in, APK out. Build Buddy is an Android app that sends a project zip to your GitHub repository, watches the GitHub Actions build and brings the result back to your phone. No computer or Android Studio needed.
 
@@ -19,6 +19,12 @@ Zip in, APK out. Build Buddy is an Android app that sends a project zip to your 
 - Recent runs with All, Passed and Failed filters
 - Install APKs, or save any build file (APK, EXE and others)
 - Before installing, shows whether an APK is new, an update or needs an uninstall
+
+**Files**
+- Upload any file to a folder you choose, with a warning before replacing
+- Browse, edit and delete repository files
+- Write your own commit message
+- Start a manual workflow from the app
 
 **Repo setup**
 - Adds `unzip.yml` and `build.yml` to an Android project with an `app/` folder
