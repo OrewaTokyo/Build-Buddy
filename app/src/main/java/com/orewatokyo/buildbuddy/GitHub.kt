@@ -22,7 +22,7 @@ private val download = Regex("status code:? (429|502|503|504)|Too Many Requests|
 
 fun JSONArray.objects() = (0 until length()).map { getJSONObject(it) }
 
-class Run(val id: Long, val name: String, val state: String, val done: Boolean, val number: Int, val created: String, val branch: String)
+class Run(val id: Long, val name: String, val state: String, val done: Boolean, val number: Int, val created: String, val branch: String, val attempt: Int, val event: String)
 
 class GitHub(private val token: String) {
     private fun open(url: String): HttpURLConnection {
@@ -63,11 +63,14 @@ class GitHub(private val token: String) {
 
     fun branches(repo: String) = JSONArray(text("/repos/$repo/branches?per_page=100")).objects().map { it.getString("name") }
 
+    fun defaultBranch(repo: String) = JSONObject(text("/repos/$repo")).getString("default_branch")
+
     fun repos() = JSONArray(text("/user/repos?per_page=100&sort=pushed")).objects().map { it.getString("full_name") }
     fun runs(repo: String) = list("/repos/$repo/actions/runs?per_page=30", "workflow_runs").map {
         val done = it.getString("status") == "completed"
         Run(it.getLong("id"), it.getString("name"), it.getString(if (done) "conclusion" else "status"), done,
-            it.getInt("run_number"), it.getString("created_at").take(16).replace('T', ' ') + " UTC", it.optString("head_branch"))
+            it.getInt("run_number"), it.getString("created_at").take(16).replace('T', ' ') + " UTC", it.optString("head_branch"),
+            it.optInt("run_attempt", 1), it.optString("event"))
     }
 
     private fun post(path: String) {
@@ -127,7 +130,12 @@ class GitHub(private val token: String) {
                 while (true) {
                     val entry = zip.nextEntry ?: break
                     // only the file name is kept, so an entry can't write outside the folder
-                    if (!entry.isDirectory) out.add(File(folder, File(entry.name).name).also { f -> f.outputStream().use { zip.copyTo(it) } })
+                    if (entry.isDirectory) continue
+                    val name = File(entry.name).name
+                    var target = File(folder, name)
+                    if (target in out) target = File(folder, "${out.size}-$name")
+                    target.outputStream().use { zip.copyTo(it) }
+                    out.add(target)
                 }
             }
         }

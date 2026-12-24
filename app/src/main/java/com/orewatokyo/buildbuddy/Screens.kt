@@ -196,7 +196,7 @@ fun HistoryTab(showBuild: () -> Unit) {
         TextButton({ reload++ }) { Text("Refresh") }
     }
     val list = runs?.filter {
-        filter == "All" || (filter == "Passed" && it.state == "success") || (filter == "Failed" && it.state == "failure")
+        filter == "All" || (filter == "Passed" && it.state == "success") || (filter == "Failed" && it.done && it.state !in listOf("success", "skipped", "cancelled"))
     }
     if (list?.isEmpty() == true) Text("No runs here.", color = Muted)
     list?.forEach { r ->
@@ -210,9 +210,16 @@ fun HistoryTab(showBuild: () -> Unit) {
                     Watch.runs = emptyList(); Watch.errors = ""; Watch.files = emptyList(); Watch.message = "Downloading…"
                     showBuild()
                     // outlives this tab, which is about to close
+                    // blocks a new build from clearing the folder mid-download
+                    Watch.busy = true
+                    Watch.started = SystemClock.elapsedRealtime()
                     MainScope().io {
-                        Watch.files = it.files(repo, r.id, ctx.cacheDir)
-                        Watch.message = if (Watch.files.isNotEmpty()) "Files ready" else "No files kept for this run"
+                        try {
+                            Watch.files = it.files(repo, r.id, ctx.cacheDir)
+                            Watch.message = if (Watch.files.isNotEmpty()) "Files ready" else "No files kept for this run"
+                        } finally {
+                            Watch.busy = false
+                        }
                     }
                 }, enabled = !Watch.busy) { Text("Get files") }
                 else {
@@ -220,7 +227,7 @@ fun HistoryTab(showBuild: () -> Unit) {
                         Watch.message = "Errors from run #${r.number}"; Watch.runs = emptyList(); Watch.files = emptyList()
                         Watch.title = "$repo · run #${r.number} (${r.branch})"
                         showBuild()
-                        MainScope().io { Watch.errors = it.errors(repo, r.id) }
+                        MainScope().io { Watch.errors = it.errors(repo, r.id).ifEmpty { "No job log. Open the run on GitHub for details." } }
                     }, enabled = !Watch.busy) { Text("Errors") }
                     TextButton({ Watch.start(ctx, repo, rerun = listOf(r), ref = r.branch); showBuild() }, enabled = !Watch.busy) { Text("Re-run") }
                 }
@@ -300,12 +307,12 @@ fun SettingsTab(showBuild: () -> Unit) {
     Section("Security") {
         Toggle("App lock (screen lock or fingerprint)", lock) {
             if (it && !ctx.getSystemService(KeyguardManager::class.java).isDeviceSecure) note = "Set a phone screen lock first."
-            else { lock = it; ctx.prefs.edit().putBoolean("lock", it).apply() }
+            else { lock = it; ctx.prefs.edit().putBoolean("lock", it).apply(); (ctx as MainActivity).protect() }
             Unit
         }
         Toggle("Block screenshots", secure) {
             secure = it; ctx.prefs.edit().putBoolean("secure", it).apply()
-            (ctx as MainActivity).secure(it)
+            (ctx as MainActivity).protect()
         }
         Text("The token is encrypted with Android Keystore and sent only to api.github.com.", color = Muted)
     }
@@ -327,7 +334,7 @@ fun SettingsTab(showBuild: () -> Unit) {
         }, Modifier.fillMaxWidth()) { Text("Notification settings") }
     }
     Section("About") {
-        Text("Build Buddy 1.1")
+        Text("Build Buddy 1.2")
         TextButton({ ctx.browse("https://github.com/OrewaTokyo/Build-Buddy") }) { Text("Source on GitHub") }
     }
 

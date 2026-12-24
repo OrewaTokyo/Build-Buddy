@@ -85,8 +85,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         Session.load(prefs)
         locked = prefs.getBoolean("lock", false)
-        secure(prefs.getBoolean("secure", false))
-        read(intent)
+        protect()
+        // don't re-apply an old shared zip after a restart or from recents
+        if (savedInstanceState == null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) read(intent)
         setContent {
             val colors = darkColorScheme(
                 primary = Teal, onPrimary = Navy, background = Navy, onBackground = Ink,
@@ -101,8 +102,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    fun secure(on: Boolean) {
-        if (on) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+    fun protect() {
+        val lock = prefs.getBoolean("lock", false)
+        var block = prefs.getBoolean("secure", false)
+        // the lock also hides the preview in recent apps
+        if (android.os.Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(!lock) else block = block || lock
+        if (block) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
     }
 
@@ -113,8 +118,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        val away = leftAt > 0 && SystemClock.elapsedRealtime() - leftAt > 60_000
-        if (!external && away && prefs.getBoolean("lock", false)) locked = true
+        val away = leftAt > 0 && SystemClock.elapsedRealtime() - leftAt > if (external) 300_000 else 60_000
+        if (away && prefs.getBoolean("lock", false)) locked = true
         external = false
     }
 
@@ -190,13 +195,15 @@ suspend fun Context.readZip(uri: Uri) {
     Session.zip = null
     Session.zip = withContext(Dispatchers.IO) {
         runCatching {
+            val size = contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: 0L
+            require(size <= 40_000_000)
             val found = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
                 ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: "upload"
             val name = if (found.endsWith(".zip")) found else "$found.zip"
             inspect(name, contentResolver.openInputStream(uri)!!.use { it.readBytes() })
         }.getOrNull()
     }
-    if (Session.zip == null) Watch.message = "Couldn't read that zip"
+    if (Session.zip == null) Watch.message = "Couldn't read that zip (the limit is 40 MB)"
 }
 
 fun Context.install(apk: File) {

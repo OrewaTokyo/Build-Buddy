@@ -59,7 +59,8 @@ object Watch {
         File(ctx.cacheDir, "files").deleteRecursively(); runs = emptyList()
         message = if (upload != null) "Uploading…" else "Re-running…"
         started = SystemClock.elapsedRealtime()
-        ContextCompat.startForegroundService(ctx, Intent(ctx, WatchService::class.java))
+        runCatching { ContextCompat.startForegroundService(ctx, Intent(ctx, WatchService::class.java)) }
+            .onFailure { busy = false; message = "Couldn't start: ${it.message}" }
     }
 }
 
@@ -80,7 +81,15 @@ class WatchService : Service() {
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(NotificationChannel("watch", "Build progress", NotificationManager.IMPORTANCE_LOW))
         manager.createNotificationChannel(NotificationChannel("result", "Build results", NotificationManager.IMPORTANCE_HIGH))
-        ServiceCompat.startForeground(this, 1, note("watch", "Watching ${Watch.repo}"), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        try {
+            ServiceCompat.startForeground(this, 1, note("watch", "Watching ${Watch.repo}"), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } catch (e: Exception) {
+            // Android 15 limits how long apps may run this kind of service each day
+            Watch.busy = false
+            Watch.message = "Android blocked background work: ${e.message}"
+            stopSelf()
+            return START_NOT_STICKY
+        }
         // keeps checking with the screen off
         val lock = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "bb:watch")
         lock.acquire(35 * 60_000L)
@@ -108,43 +117,57 @@ class WatchService : Service() {
         val repo = Watch.repo
         val zip = Watch.zip
         val again = Watch.again
-        val ref = Watch.branch
+        val ref = Watch.branch.ifEmpty { withContext(Dispatchers.IO) { gh.defaultBranch(repo) } }
         var retried = false
         val before = withContext(Dispatchers.IO) {
             val last = gh.runs(repo).maxOfOrNull { it.id } ?: 0L
-            if (zip != null) gh.upload(repo, zip.name, zip.bytes, ref) else again.forEach { gh.rerun(repo, it) }
+            if (zip != null) gh.upload(repo, zip.name, zip.bytes, Watch.branch) else again.forEach { gh.rerun(repo, it) }
             last
         }
         Watch.message = "Waiting for the workflow…"
         val ids = again.map { it.id }.toSet()
         var quiet = 0
+        var misses = 0
+        // a re-run keeps its id, so wait for a newer attempt before trusting its state
+        val wait = again.associate { it.id to it.attempt }.toMutableMap()
         repeat(180) { tick ->
             delay(10_000)
-            val runs = withContext(Dispatchers.IO) { runCatching { gh.runs(repo) }.getOrNull() }
-                ?.filter { (it.id > before && (ref.isEmpty() || it.branch == ref)) || it.id in ids } ?: return@repeat
+            val fetched = withContext(Dispatchers.IO) { runCatching { gh.runs(repo) } }
+            val all = fetched.getOrNull()
+            if (all == null) {
+                check(++misses < 30) { "Lost contact with GitHub: ${fetched.exceptionOrNull()?.message}" }
+                return@repeat
+            }
+            misses = 0
+            val runs = all.filter { (it.id > before && it.branch == ref && it.event != "schedule") || it.id in ids }
             if (runs.isEmpty()) {
                 check(tick < 18) { "No workflow started. Check the repo's Actions tab." }
                 return@repeat
             }
             Watch.runs = runs.reversed()
             Watch.message = "Building…"
-            quiet = if (runs.all { it.done }) quiet + 1 else 0
+            quiet = if (runs.all { it.done && it.attempt > (wait[it.id] ?: 0) }) quiet + 1 else 0
             if (quiet < 3) return@repeat
             val bad = runs.firstOrNull { it.state != "success" && it.state != "skipped" }
             var retrying = false
+            var noFiles = false
             withContext(Dispatchers.IO) {
                 if (bad != null) {
                     gh.flaky = false
-                    val found = gh.errors(repo, bad.id)
-                    if (gh.flaky && !retried && getSharedPreferences("bb", MODE_PRIVATE).getBoolean("retry", true)) {
-                        gh.rerun(repo, bad)
+                    val found = runCatching { gh.errors(repo, bad.id) }.getOrElse { "Couldn't load the log: ${it.message}" }
+                        .ifEmpty { if (bad.state == "cancelled") "" else "No job log. Open the run on GitHub for details." }
+                    if (gh.flaky && !retried && getSharedPreferences("bb", MODE_PRIVATE).getBoolean("retry", true)
+                        && runCatching { gh.rerun(repo, bad) }.isSuccess) {
+                        wait[bad.id] = bad.attempt
                         retried = true
                         retrying = true
                     } else {
                         Watch.title = "$repo · run #${bad.number} (${bad.branch})"
                         Watch.errors = found
                     }
-                } else Watch.files = runs.filter { it.state == "success" }.flatMap { gh.files(repo, it.id, cacheDir) }
+                } else runCatching { runs.filter { it.state == "success" }.flatMap { gh.files(repo, it.id, cacheDir) } }
+                    .onSuccess { Watch.files = it }.onFailure { noFiles = true }
+                Unit
             }
             if (retrying) {
                 Watch.message = "Download error, re-running once…"
@@ -152,6 +175,7 @@ class WatchService : Service() {
                 return@repeat
             }
             Watch.message = when {
+                bad == null && noFiles -> "Build passed, but the download failed. Use History, then Get files."
                 bad == null -> "Build passed"
                 bad.state == "cancelled" -> "Build cancelled"
                 else -> "Build failed"
